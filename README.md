@@ -49,7 +49,8 @@ chmod +x pg_drop_users.sh
    text interpolation.
 4. **Phase 4 — verify and report.** Each role is re-queried in
    `pg_roles`. A timestamped audit log and CSV summary are written,
-   and an email summary is sent — even on partial failure.
+   and an email summary is sent on every run that is not a
+   `--dry-run` — unless `--no-email` is passed.
 
 ## Files
 
@@ -80,6 +81,7 @@ for one run. Copy the template and edit it; it contains no passwords.
 - `servers_file`, `users_file` — used only when no CLI input is given
 - `email_to`, `email_from`, `mail_cmd`, `sendmail_path` — email
   summary settings; `mail_cmd` is `mailx`, `sendmail`, or `auto`
+  (default `auto` — picks `mailx` if present, else `sendmail`)
 
 ## Servers
 
@@ -178,31 +180,32 @@ exit. Never put a password in the conf file, `servers.txt`, or `users.txt`.
 
 ## Email
 
-A summary is sent to `email_to` in the conf, with the run status
-(`SUCCESS` / `PARTIAL` / `FAILED`) in the subject. The body has the
-counts and a per-server / per-user table (dropped, verified gone,
-still present, blocked, not found, not approved). The audit log and
-CSV summary are attached — the full log is no longer inlined in
-the body.
+Every run that is not a `--dry-run` sends a summary email to
+`email_to` in the conf, with the run status (`SUCCESS` / `PARTIAL` /
+`FAILED`) in the subject. You do not need to pass any mail option:
+the transport is picked automatically — `mailx` if it is in PATH,
+else `sendmail` (`mail_cmd = auto` in the conf, the default). If
+both are installed, `mailx` is used. To force one, set `mail_cmd`
+to `mailx` or `sendmail` in the conf, or pass `--mail-cmd` for one
+run.
 
-Transports, set with `mail_cmd` in the conf or `--mail-cmd`:
+The body has the counts and a per-server / per-user table (dropped,
+verified gone, still present, blocked, not found, not approved).
+The audit log and CSV summary are attached — the full log is no
+longer inlined in the body.
 
-- `mailx` (default) — the `mailx` binary, with the CSV and log
-  attached (`-A` on GNU mailx, `-a` on heirloom mailx).
-- `sendmail` — sends via `sendmail_path` (default
-  `/usr/sbin/sendmail`), as a MIME multipart message with the CSV
-  and log as base64 attachments.
-- `auto` — `mailx` if present, else `sendmail`.
-
-If `email_to` is empty, or no mail transport is found, a warning is
-printed and logged — the drop result is not hidden. Use
-`--mail-cmd sendmail` on hosts where `mailx` is not installed, or
-where the mail is relayed through the local sendmail / postfix
-setup.
+The only way to skip the email is `--no-email`:
 
 ```bash
-./pg_drop_users.sh -u alice --mail-cmd sendmail --ask-password
+./pg_drop_users.sh -u alice --no-email --ask-password
 ```
+
+If `email_to` is empty and you did not pass `--no-email` or
+`--dry-run`, the script refuses to run at all — before asking for
+a password or dropping anything — so a drop never happens without
+its email trail. If neither `mailx` nor `sendmail` is found, a
+warning is printed and logged, and the run still exits with the
+drop result — the drop is not hidden.
 
 ## Example use cases
 
@@ -271,26 +274,57 @@ the script at them, so real hosts and roles are never committed.
   --users-file /home/dba/leavers.txt --ask-password
 ```
 
-### 8. All databases, one user held back, sendmail
+### 8. All databases, one user held back, email automatic
 Check owned objects in every database, skip one leaver for now,
-and email the summary via sendmail instead of mailx.
+and let the script pick the mail transport itself — no mail
+option needed, even when both `mailx` and `sendmail` are
+installed. The email is sent automatically at the end of the run.
 
 ```bash
 ./pg_drop_users.sh -u alice,bob,carol --exclude-users carol \
-  --all-dbs --mail-cmd sendmail --dry-run
+  --all-dbs --dry-run
 ./pg_drop_users.sh -u alice,bob --exclude-users carol \
-  --all-dbs --mail-cmd sendmail --ask-password
+  --all-dbs --ask-password
 ```
 
 At each prompt, answer `y` for the rows you want dropped and
 anything else to skip that row; `a` approves the rest, `q` aborts.
+To force sendmail for one run instead of the automatic pick:
+`--mail-cmd sendmail`.
+
+### 9. Skip the email for one run
+The email is on by default on every real run. The only way to
+skip it is `--no-email` — for example a test run on a scratch
+cluster where nobody needs the summary.
+
+```bash
+./pg_drop_users.sh -u alice --no-email --ask-password
+```
+
+If `email_to` is empty in the conf and you did not pass
+`--no-email`, the script refuses to run for real, before any
+drop.
+
+### 10. Per-item approval in practice
+Approve each candidate on its own, instead of approving them
+all at once. This is the default — no flag needed.
+
+```bash
+./pg_drop_users.sh -u alice,bob --all-dbs --ask-password
+# Drop alice on aurora-prd ... ? [y/N/a/q] y
+# Drop bob   on aurora-prd ... ? [y/N/a/q] n   <- bob is skipped
+```
+
+To go back to the old behaviour — type `DROP` once for every
+candidate — use `--approve-all`. For a reviewed, automated run,
+use `--yes` instead, which skips prompting entirely.
 
 ## Options
 
 See `./pg_drop_users.sh --help` for the full list, including `--conf`,
 `--sslmode`, `--timeout`, `--log`, `--csv`, `--all-dbs`,
-`--exclude-users`, `--exclude-servers`, `--approve-all`, and
-`--mail-cmd` / `--sendmail-path`.
+`--exclude-users`, `--exclude-servers`, `--approve-all`, `--no-email`,
+and `--mail-cmd` / `--sendmail-path`.
 
 ## Testing
 

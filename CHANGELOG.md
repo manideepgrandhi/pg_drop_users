@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.1 — automatic mail transport, email on every run, --no-email
+
+- `mail_cmd` now defaults to `auto`: the script picks `mailx` if
+  it is in PATH, else `sendmail`. You do not need to pass
+  `--mail-cmd` or set `mail_cmd`, even when both are installed.
+  `--mail-cmd mailx` / `sendmail` still force one for a run.
+- Every run that is not a `--dry-run` now sends the email summary.
+  The only way to skip it is `--no-email`. If `email_to` is empty
+  and neither `--no-email` nor `--dry-run` is given, the script
+  refuses to run at all, before asking for a password or dropping
+  anything, so a drop never happens without its email trail.
+- README examples updated for the new features: all-database scan
+  with per-item approval and exclusions (use case 8), skipping
+  the email with `--no-email` (use case 9), and per-item approval
+  in practice (use case 10).
+
 ## v1.1.0 — all-database scan, per-item approval, better email, sendmail
 
 - `--all-dbs` (conf `all_databases`): owned objects are now counted

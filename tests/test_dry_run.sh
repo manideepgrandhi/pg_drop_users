@@ -80,8 +80,8 @@ bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q -- "--all-dbs" || fail "--h
 bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q -- "--exclude-users" || fail "--help does not list --exclude-users"
 bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q -- "--approve-all" || fail "--help does not list --approve-all"
 bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q -- "--mail-cmd" || fail "--help does not list --mail-cmd"
-bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q "sendmail" || fail "--help does not mention sendmail"
-pass "--help lists --all-dbs, --exclude-*, --approve-all, --mail-cmd / sendmail"
+bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q -- "--no-email" || fail "--help does not list --no-email"
+pass "--help lists --all-dbs, --exclude-*, --approve-all, --mail-cmd / sendmail, --no-email"
 
 # --- invalid mail_cmd is rejected before any connection -------------------
 if bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/pg_drop_users.conf" \
@@ -201,6 +201,53 @@ printf 'n\nn\n' | bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/fake.conf" \
 grep -q "No roles were approved" "$TMP/fake2.out" || fail "decline-all run did not report no approvals"
 test ! -f "$TMP/email2.txt" || fail "decline-all run sent an email"
 pass "declining every candidate drops nothing and sends no email"
+
+# --- auto transport: mailx is picked when both mailx and sendmail exist --
+cat > "$TMP/bin/mailx" <<'EOS'
+#!/usr/bin/env bash
+printf 'mailx args: %s\n' "$*" >> "$FAKE_MAILX_LOG"
+cat > "$FAKE_MAILX_OUT"
+exit 0
+EOS
+chmod +x "$TMP/bin/mailx"
+sed 's/^mail_cmd = sendmail$/mail_cmd = auto/' "$TMP/fake.conf" > "$TMP/fake-auto.conf"
+export FAKE_MAILX_LOG="$TMP/mailx.log"
+export FAKE_MAILX_OUT="$TMP/mailx.txt"
+export FAKE_SENDMAIL_OUT="$TMP/email3.txt"
+rm -f "$TMP/mailx.txt" "$TMP/email3.txt"
+: > "$TMP/psql.log"
+printf 'y\n' | bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/fake-auto.conf" \
+    --servers-file "$TMP/fake-servers.txt" -u alice --all-dbs \
+    --log "$TMP/fake3.log" --csv "$TMP/fake3.csv" > "$TMP/fake3.out" 2>&1 \
+    || fail "auto-transport run exited non-zero"
+test -f "$TMP/mailx.txt" || fail "auto transport did not use mailx"
+test ! -f "$TMP/email3.txt" || fail "auto transport used sendmail instead of mailx"
+grep -q "via mailx" "$TMP/fake3.log" || fail "log does not say the email went via mailx"
+pass "auto transport picks mailx when both mailx and sendmail are present"
+
+# --- --no-email: drop happens, no email is sent ---------------------------
+export FAKE_SENDMAIL_OUT="$TMP/email4.txt"
+rm -f "$TMP/email4.txt"
+printf 'y\n' | bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/fake.conf" \
+    --servers-file "$TMP/fake-servers.txt" -u alice --all-dbs --no-email \
+    --log "$TMP/fake4.log" --csv "$TMP/fake4.csv" > "$TMP/fake4.out" 2>&1 \
+    || fail "--no-email run exited non-zero"
+grep -q "DROPPED" "$TMP/fake4.out" || fail "--no-email run did not drop the role"
+grep -q "EMAIL skipped: --no-email" "$TMP/fake4.log" || fail "log does not record --no-email"
+test ! -f "$TMP/email4.txt" || fail "--no-email run sent an email"
+pass "--no-email drops the role and sends no email"
+
+# --- empty email_to on a real run: refuse before any drop -----------------
+sed 's/^email_to = dba-team@example.com$/email_to =/' "$TMP/fake.conf" > "$TMP/noemail.conf"
+: > "$TMP/psql.log"
+if printf 'y\n' | bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/noemail.conf" \
+    --servers-file "$TMP/fake-servers.txt" -u alice --all-dbs \
+    --log "$TMP/fake5.log" --csv "$TMP/fake5.csv" > "$TMP/fake5.out" 2>&1; then
+    fail "empty email_to on a real run was accepted"
+fi
+grep -q "email_to is empty" "$TMP/fake5.out" || fail "empty email_to error does not mention email_to"
+grep -q "DROP ROLE" "$TMP/psql.log" && fail "empty email_to run dropped a role before refusing"
+pass "empty email_to on a real run refuses before any drop"
 
 # --- shellcheck, if available ---------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

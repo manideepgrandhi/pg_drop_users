@@ -43,7 +43,7 @@ SSLMODE="$DEFAULT_SSLMODE"
 PROTECTED_ROLES="$DEFAULT_PROTECTED"
 EMAIL_TO=""
 EMAIL_FROM=""
-MAIL_CMD="mailx"
+MAIL_CMD="auto"
 SENDMAIL_PATH="/usr/sbin/sendmail"
 ALL_DBS=false
 EXCLUDE_USERS_CFG=""
@@ -67,6 +67,7 @@ TERMINATE_SESSIONS=false
 ASK_PASSWORD=false
 AUTO_YES=false
 APPROVE_ALL=false
+NO_EMAIL=false
 ALL_DBS_SET=false
 MAIL_CMD_SET=false
 SENDMAIL_PATH_SET=false
@@ -147,8 +148,11 @@ Safety & execution:
                              instead of approving each one separately
   -y, --yes                  Skip the interactive approval prompt (use only
                              for reviewed, automated runs)
-      --mail-cmd CMD         mailx | sendmail | auto (default: mailx)
+      --mail-cmd CMD         mailx | sendmail | auto (default: auto -
+                             picks mailx if present, else sendmail)
       --sendmail-path PATH   sendmail binary (default: /usr/sbin/sendmail)
+      --no-email             Do not send the email summary (default: send
+                             it on every run that is not a dry-run)
   -l, --log FILE             Audit log file (default: pg_drop_users_<ts>.log)
       --csv FILE             CSV summary (default: pg_drop_users_<ts>.csv)
   -h, --help                 Show this help and exit
@@ -159,7 +163,8 @@ Examples:
   $SCRIPT_NAME -S servers.txt -U users.txt --reassign-to dba_archive
   $SCRIPT_NAME -s db1.example.com,db2.example.com:5434 -u alice --port 5434
   $SCRIPT_NAME -u alice --all-dbs --dry-run
-  $SCRIPT_NAME -u alice,bob --exclude-users bob --mail-cmd sendmail
+  $SCRIPT_NAME -u alice,bob --exclude-users bob
+  $SCRIPT_NAME -u alice --no-email --dry-run
 EOF
 }
 
@@ -300,6 +305,7 @@ while [[ $# -gt 0 ]]; do
         --mail-cmd)
             [[ $# -lt 2 ]] && die "Missing value for $1"
             MAIL_CMD="$2"; MAIL_CMD_SET=true; shift 2 ;;
+        --no-email)      NO_EMAIL=true; shift ;;
         --sendmail-path)
             [[ $# -lt 2 ]] && die "Missing value for $1"
             SENDMAIL_PATH="$2"; SENDMAIL_PATH_SET=true; shift 2 ;;
@@ -376,6 +382,15 @@ touch "$CSV_FILE" 2>/dev/null || die "Cannot write to CSV file: $CSV_FILE"
 printf 'server,user,status,superuser,active_sessions,owned_objects,port,notes,owned_databases\n' > "$CSV_FILE"
 
 log_msg "=== Starting pg_drop_users run (dry_run=$DRY_RUN, admin=$ADMIN_USER, db=$DATABASE, ports=$DEFAULT_PORTS_CFG) ==="
+
+# Email is sent on every run that is not a dry-run, unless --no-email
+# is given. Fail fast here, before any password prompt or drop, if
+# there is nobody to send it to - a silent no-email run would hide
+# the audit trail. --dry-run and --no-email are the only exceptions.
+if [[ "$DRY_RUN" != true && "$NO_EMAIL" != true && -z "$EMAIL_TO" ]]; then
+    log_msg "EMAIL required but email_to is empty"
+    die "email_to is empty in the conf file; set email_to, or pass --no-email to skip the email summary"
+fi
 
 # ---------------------------------------------------------------------------
 # Password: PGPASSWORD env, then --ask-password, then ~/.pgpass / libpq
@@ -956,7 +971,10 @@ log_msg "SUMMARY status=$RUN_STATUS dropped=$dropped_count failed=$failed_count 
 #   auto     - mailx if present, else sendmail, else no email
 # The body is a short summary with a per-server / per-user table.
 # The full detail is in the attached log and CSV, not inlined.
-if [[ -z "$EMAIL_TO" ]]; then
+if [[ "$NO_EMAIL" == true ]]; then
+    printf 'Email skipped with --no-email.\n'
+    log_msg "EMAIL skipped: --no-email"
+elif [[ -z "$EMAIL_TO" ]]; then
     printf '%sWarning:%s email_to is empty in the conf file; no email sent.\n' "$YELLOW" "$NC"
     log_msg "EMAIL skipped: email_to empty"
 else
