@@ -1,4 +1,0 @@
-# users.txt.example - copy to users.txt and replace with your roles.
-# One PostgreSQL role per line. # comments and blank lines ignored.
-alice
-bob
