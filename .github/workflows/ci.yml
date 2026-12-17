@@ -11,9 +11,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install shellcheck
         run: sudo apt-get update -y && sudo apt-get install -y shellcheck
+      - name: Ensure psql client
+        run: command -v psql >/dev/null 2>&1 || sudo apt-get install -y postgresql-client
       - name: shellcheck
         run: shellcheck -S warning pg_drop_users.sh tests/test_dry_run.sh
       - name: bash syntax check
         run: bash -n pg_drop_users.sh && bash -n tests/test_dry_run.sh
       - name: Smoke tests (no real database)
-        run: ./tests/test_dry_run.sh
+        # Run via bash, not ./tests/... : GitHub web upload strips the
+        # executable bit, so direct execution fails with exit 126.
+        run: bash ./tests/test_dry_run.sh
