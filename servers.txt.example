@@ -1,7 +1,0 @@
-# servers.txt.example - copy to servers.txt and replace with your servers.
-# One Aurora / PostgreSQL endpoint per line. # comments and blank lines ignored.
-# Forms: host, host:port, or a postgres:// URI.
-# A host with no port is tried on default_ports from the conf (5432, then 5434).
-aurora-prd.cluster-xxxx.us-east-1.rds.amazonaws.com
-aurora-stg.cluster-yyyy.us-east-1.rds.amazonaws.com:5434
-# postgres://aurora-dev.cluster-zzzz.us-east-1.rds.amazonaws.com:5432/postgres
