@@ -1,6 +1,7 @@
-# Real server / user lists and run outputs are never committed.
-servers.txt
-users.txt
+# Run outputs are never committed. servers.txt and users.txt are
+# tracked templates with fake values only - do not commit real
+# hosts or roles in them; use --servers-file / --users-file with
+# a file outside the repo for real runs.
 *.log
 *.csv
 reports/

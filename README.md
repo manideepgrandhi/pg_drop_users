@@ -14,10 +14,11 @@ git clone https://github.com/manideepgrandhi/pg_drop_users.git
 cd pg_drop_users
 chmod +x pg_drop_users.sh
 
-# 1. Copy the examples and edit them (real lists are git-ignored).
-cp servers.txt.example servers.txt
-cp users.txt.example users.txt
+# 1. Edit the files in place - no copy step.
 # edit servers.txt, users.txt, and pg_drop_users.conf
+# servers.txt / users.txt in the repo hold fake placeholder values
+# only. For real runs, use a separate file outside the repo with
+# --servers-file / --users-file, or -s / -u on the command line.
 
 # 2. Check the plan without changing anything.
 ./pg_drop_users.sh --dry-run
@@ -47,9 +48,8 @@ cp users.txt.example users.txt
 | --- | --- |
 | `pg_drop_users.sh` | The script. `chmod +x` after cloning. |
 | `pg_drop_users.conf` | Separate settings file (see below). |
-| `servers.txt` | Your servers, auto-picked. Not committed — see `.gitignore`. |
-| `users.txt` | Your roles, auto-picked unless `-u` / `-U` is given. Not committed. |
-| `servers.txt.example`, `users.txt.example` | Safe examples with fake values only. |
+| `servers.txt` | Your servers, auto-picked. Tracked template with fake values only — do not commit real hosts; use `--servers-file` with a file outside the repo for real runs. |
+| `users.txt` | Your roles, auto-picked unless `-u` / `-U` is given. Tracked template with fake values only — do not commit real roles; use `--users-file` for real runs. |
 
 ## Configuration — `pg_drop_users.conf`
 
@@ -144,6 +144,73 @@ the counts and the log / CSV paths, and the full log. If `email_to` is
 empty, or `mailx` is missing, a warning is printed and logged — the
 drop result is not hidden.
 
+## Example use cases
+
+### 1. Leaver cleanup — drop ex-employees from every cluster
+The main use case. Put the clusters in `servers.txt` and the
+leavers in `users.txt`, check the report, then drop them all in
+one run.
+
+```bash
+./pg_drop_users.sh --dry-run          # check who exists where first
+./pg_drop_users.sh --ask-password     # type DROP at the prompt to proceed
+```
+
+### 2. Check-only audit before a change window
+Find out who exists where, without dropping anything or sending
+an email. Good for attaching to a change ticket.
+
+```bash
+./pg_drop_users.sh --dry-run --log audit-2026-12-17.log --csv audit-2026-12-17.csv
+```
+
+### 3. One-off drop — one user, one server, no files
+No need to edit any list. Pass both on the command line.
+
+```bash
+./pg_drop_users.sh -s aurora-prd.cluster-xxxx.us-east-1.rds.amazonaws.com \
+  -u alice --ask-password
+```
+
+### 4. Cluster on a non-default port
+A host with no port is tried on 5432, then 5434. If you know the
+port, say so — it is used for that server only.
+
+```bash
+./pg_drop_users.sh -s aurora-stg.cluster-yyyy.us-east-1.rds.amazonaws.com:5434 \
+  -u bob --dry-run
+./pg_drop_users.sh -u bob --port 5434
+```
+
+### 5. Role owns objects or has active sessions
+A plain `DROP ROLE` fails if the role owns objects or is logged
+in. Reassign its objects first, and terminate its sessions.
+
+```bash
+./pg_drop_users.sh -u alice --reassign-to dba_archive \
+  --terminate-sessions --ask-password
+```
+
+### 6. Automated run after a review
+For a scheduled or reviewed run, skip the interactive prompt,
+but keep the audit trail. Only use `--yes` after a `--dry-run`
+review — the drop is still verified afterwards and emailed.
+
+```bash
+./pg_drop_users.sh --yes --log /var/log/pg_drop_users.log \
+  --csv /var/log/pg_drop_users.csv
+```
+
+### 7. Real lists kept outside the repo
+`servers.txt` / `users.txt` in the repo hold fake values only.
+For real runs, keep the real lists outside the repo and point
+the script at them, so real hosts and roles are never committed.
+
+```bash
+./pg_drop_users.sh --servers-file /home/dba/real-servers.txt \
+  --users-file /home/dba/leavers.txt --ask-password
+```
+
 ## Options
 
 See `./pg_drop_users.sh --help` for the full list, including `--conf`,
@@ -153,7 +220,7 @@ See `./pg_drop_users.sh --help` for the full list, including `--conf`,
 
 ```bash
 bash -n pg_drop_users.sh
-./tests/test_dry_run.sh
+bash ./tests/test_dry_run.sh
 ```
 
 The test uses unreachable fake servers, so it needs no real database.

@@ -1,0 +1,7 @@
+# users.txt - edit in place, no copy step.
+# WARNING: this file is tracked in git. Keep only fake placeholder
+# values here. For real roles, use a separate file outside the
+# repo with --users-file, or -u on the command line.
+# One PostgreSQL role per line. # comments and blank lines ignored.
+alice
+bob
