@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.1.0 — all-database scan, per-item approval, better email, sendmail
+
+- `--all-dbs` (conf `all_databases`): owned objects are now counted
+  in every connectable database on each server, not just the
+  maintenance database. Owned objects now count tables/views,
+  schemas, and types. The per-database breakdown is in the report
+  notes and in a new `owned_databases` CSV column. `--reassign-to`
+  also runs in every database. URI entries are scanned in the
+  maintenance database only, and the log says so.
+- Approval is now per candidate by default: `y` to drop that
+  server x user, anything else to skip it, `a` to approve the rest,
+  `q` to abort. `--approve-all` restores the old gate (type `DROP`
+  once for all candidates). `--yes` is unchanged.
+- `--exclude-users` / `--exclude-servers` (conf `exclude_users` /
+  `exclude_servers`): skip a role or a server even if it is listed.
+- Better email: the body now has a per-server / per-user table, and
+  the audit log and CSV are attached instead of inlining the full
+  log in the body.
+- sendmail support: `mail_cmd` in the conf (or `--mail-cmd`) can be
+  `mailx` (default), `sendmail` (via `sendmail_path`, default
+  `/usr/sbin/sendmail`, MIME multipart with base64 attachments),
+  or `auto` (mailx if present, else sendmail).
+
 ## v1.0.2 — example use cases and CI fix
 
 - Added "Example use cases" to the README: leaver cleanup,

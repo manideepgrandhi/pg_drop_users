@@ -44,6 +44,10 @@ PROTECTED_ROLES="$DEFAULT_PROTECTED"
 EMAIL_TO=""
 EMAIL_FROM=""
 MAIL_CMD="mailx"
+SENDMAIL_PATH="/usr/sbin/sendmail"
+ALL_DBS=false
+EXCLUDE_USERS_CFG=""
+EXCLUDE_SERVERS_CFG=""
 SERVERS_FILE_CFG=""
 USERS_FILE_CFG=""
 
@@ -62,6 +66,12 @@ DRY_RUN=false
 TERMINATE_SESSIONS=false
 ASK_PASSWORD=false
 AUTO_YES=false
+APPROVE_ALL=false
+ALL_DBS_SET=false
+MAIL_CMD_SET=false
+SENDMAIL_PATH_SET=false
+EXCLUDE_USERS_ARG=""
+EXCLUDE_SERVERS_ARG=""
 PROMPTED_PASSWORD=false
 
 RUN_ID="$(date -u '+%Y%m%d_%H%M%S')"
@@ -105,6 +115,10 @@ User selection:
   -U, --users-file FILE      File with one role per line
                              Default: users.txt, auto-picked as above, but
                              only when no -u / -U is given
+      --exclude-users LIST   Comma-separated roles to skip (never dropped)
+      --exclude-servers LIST Comma-separated servers to skip (exact match)
+      --all-dbs              Also scan every database on each server for
+                             owned objects, not just the maintenance DB
 
 Connection:
   -a, --admin-user USER      Admin role used to connect (default: \$PGUSER or 'postgres')
@@ -128,8 +142,13 @@ Safety & execution:
                              no approval prompt, no email
       --terminate-sessions   Terminate active sessions for target roles first
       --reassign-to ROLE     REASSIGN OWNED to ROLE and DROP OWNED first
+                             (in every database, with --all-dbs)
+      --approve-all          Approve every candidate with one typed DROP,
+                             instead of approving each one separately
   -y, --yes                  Skip the interactive approval prompt (use only
                              for reviewed, automated runs)
+      --mail-cmd CMD         mailx | sendmail | auto (default: mailx)
+      --sendmail-path PATH   sendmail binary (default: /usr/sbin/sendmail)
   -l, --log FILE             Audit log file (default: pg_drop_users_<ts>.log)
       --csv FILE             CSV summary (default: pg_drop_users_<ts>.csv)
   -h, --help                 Show this help and exit
@@ -139,6 +158,8 @@ Examples:
   $SCRIPT_NAME -u alice -u bob,carol --ask-password
   $SCRIPT_NAME -S servers.txt -U users.txt --reassign-to dba_archive
   $SCRIPT_NAME -s db1.example.com,db2.example.com:5434 -u alice --port 5434
+  $SCRIPT_NAME -u alice --all-dbs --dry-run
+  $SCRIPT_NAME -u alice,bob --exclude-users bob --mail-cmd sendmail
 EOF
 }
 
@@ -199,6 +220,10 @@ load_conf() {
             email_to)        EMAIL_TO="$value" ;;
             email_from)      EMAIL_FROM="$value" ;;
             mail_cmd)        MAIL_CMD="$value" ;;
+            sendmail_path)   SENDMAIL_PATH="$value" ;;
+            all_databases)   [[ "$value" == true ]] && ALL_DBS=true || [[ "$value" == false ]] && ALL_DBS=false ;;
+            exclude_users)   EXCLUDE_USERS_CFG="$value" ;;
+            exclude_servers) EXCLUDE_SERVERS_CFG="$value" ;;
             servers_file)    SERVERS_FILE_CFG="$value" ;;
             users_file)      USERS_FILE_CFG="$value" ;;
             *) printf '%sWarning:%s unknown conf key ignored: %s\n' "$YELLOW" "$NC" "$key" >&2 ;;
@@ -264,6 +289,20 @@ while [[ $# -gt 0 ]]; do
         --reassign-to)
             [[ $# -lt 2 ]] && die "Missing value for $1"
             REASSIGN_TO="$2"; shift 2 ;;
+        --all-dbs)       ALL_DBS=true; ALL_DBS_SET=true; shift ;;
+        --approve-all)   APPROVE_ALL=true; shift ;;
+        --exclude-users)
+            [[ $# -lt 2 ]] && die "Missing value for $1"
+            EXCLUDE_USERS_ARG="$2"; shift 2 ;;
+        --exclude-servers)
+            [[ $# -lt 2 ]] && die "Missing value for $1"
+            EXCLUDE_SERVERS_ARG="$2"; shift 2 ;;
+        --mail-cmd)
+            [[ $# -lt 2 ]] && die "Missing value for $1"
+            MAIL_CMD="$2"; MAIL_CMD_SET=true; shift 2 ;;
+        --sendmail-path)
+            [[ $# -lt 2 ]] && die "Missing value for $1"
+            SENDMAIL_PATH="$2"; SENDMAIL_PATH_SET=true; shift 2 ;;
         -l|--log)
             [[ $# -lt 2 ]] && die "Missing value for $1"
             LOG_FILE="$2"; shift 2 ;;
@@ -286,6 +325,13 @@ CLI_ADMIN_USER="$ADMIN_USER"
 CLI_DATABASE="$DATABASE"
 CLI_TIMEOUT="$CONNECT_TIMEOUT"
 CLI_SSLMODE="$SSLMODE"
+CLI_ALL_DBS_SET="$ALL_DBS_SET"
+CLI_MAIL_CMD="$MAIL_CMD"
+CLI_MAIL_CMD_SET="$MAIL_CMD_SET"
+CLI_SENDMAIL_PATH="$SENDMAIL_PATH"
+CLI_SENDMAIL_PATH_SET="$SENDMAIL_PATH_SET"
+CLI_EXCLUDE_USERS="$EXCLUDE_USERS_ARG"
+CLI_EXCLUDE_SERVERS="$EXCLUDE_SERVERS_ARG"
 if [[ "$CONF_FILE_SET" == true ]]; then
     [[ -f "$CONF_FILE" ]] || die "Conf file not found: $CONF_FILE"
     load_conf "$CONF_FILE"
@@ -302,6 +348,20 @@ ADMIN_USER="$CLI_ADMIN_USER"
 DATABASE="$CLI_DATABASE"
 CONNECT_TIMEOUT="$CLI_TIMEOUT"
 SSLMODE="$CLI_SSLMODE"
+# The conf file is the default; a CLI value only wins if it was given.
+# (Re-applying the CLI values unconditionally would clobber a conf
+# all_databases=true / mail_cmd=sendmail with the built-in defaults.)
+if [[ "$CLI_ALL_DBS_SET" == true ]]; then ALL_DBS=true; fi
+if [[ "$CLI_MAIL_CMD_SET" == true ]]; then MAIL_CMD="$CLI_MAIL_CMD"; fi
+if [[ "$CLI_SENDMAIL_PATH_SET" == true ]]; then SENDMAIL_PATH="$CLI_SENDMAIL_PATH"; fi
+[[ -n "$CLI_EXCLUDE_USERS" ]] && EXCLUDE_USERS_ARG="$CLI_EXCLUDE_USERS"
+[[ -n "$CLI_EXCLUDE_SERVERS" ]] && EXCLUDE_SERVERS_ARG="$CLI_EXCLUDE_SERVERS"
+[[ -z "$EXCLUDE_USERS_ARG" ]] && EXCLUDE_USERS_ARG="$EXCLUDE_USERS_CFG"
+[[ -z "$EXCLUDE_SERVERS_ARG" ]] && EXCLUDE_SERVERS_ARG="$EXCLUDE_SERVERS_CFG"
+case "$MAIL_CMD" in
+    mailx|sendmail|auto) ;;
+    *) die "Invalid mail_cmd: '$MAIL_CMD' (allowed: mailx, sendmail, auto)" ;;
+esac
 if [[ -n "$PORT_ARG" ]]; then
     DEFAULT_PORTS_CFG="$PORT_ARG"
 elif [[ -n "$PORTS_ARG" ]]; then
@@ -313,7 +373,7 @@ if [[ -z "$LOG_FILE" ]]; then LOG_FILE="pg_drop_users_${RUN_ID}.log"; fi
 if [[ -z "$CSV_FILE" ]]; then CSV_FILE="pg_drop_users_${RUN_ID}.csv"; fi
 touch "$LOG_FILE" 2>/dev/null || die "Cannot write to log file: $LOG_FILE"
 touch "$CSV_FILE" 2>/dev/null || die "Cannot write to CSV file: $CSV_FILE"
-printf 'server,user,status,superuser,active_sessions,owned_objects,port,notes\n' > "$CSV_FILE"
+printf 'server,user,status,superuser,active_sessions,owned_objects,port,notes,owned_databases\n' > "$CSV_FILE"
 
 log_msg "=== Starting pg_drop_users run (dry_run=$DRY_RUN, admin=$ADMIN_USER, db=$DATABASE, ports=$DEFAULT_PORTS_CFG) ==="
 
@@ -413,6 +473,33 @@ dedupe_array() {
 dedupe_array SERVERS
 dedupe_array USERS
 
+# Exclusions: exact matches, applied after dedupe, before any connection.
+filter_excluded() {
+    # $1 = nameref of array, $2 = comma list to exclude
+    # shellcheck disable=SC2178
+    local -n arr="$1"
+    local list="$2"
+    local -a out=() excl=()
+    local elem e
+    IFS=',' read -r -a excl <<< "$list"
+    for elem in "${arr[@]}"; do
+        local skip=false
+        for e in "${excl[@]}"; do
+            if [[ "$(trim "$e")" == "$elem" ]]; then skip=true; break; fi
+        done
+        [[ "$skip" == false ]] && out+=("$elem")
+    done
+    arr=("${out[@]}")
+}
+if [[ -n "$EXCLUDE_SERVERS_ARG" ]]; then
+    filter_excluded SERVERS "$EXCLUDE_SERVERS_ARG"
+    log_msg "Excluded servers: $EXCLUDE_SERVERS_ARG"
+fi
+if [[ -n "$EXCLUDE_USERS_ARG" ]]; then
+    filter_excluded USERS "$EXCLUDE_USERS_ARG"
+    log_msg "Excluded users: $EXCLUDE_USERS_ARG"
+fi
+
 [[ ${#SERVERS[@]} -gt 0 ]] || die "No servers specified. Use -s/--servers or -S/--servers-file."
 [[ ${#USERS[@]} -gt 0 ]] || die "No users specified. Use -u/--users or -U/--users-file."
 
@@ -450,18 +537,34 @@ parse_server_entry() {
     fi
 }
 
-# Run a query against one host:port (or URI). Prints psql output on stdout.
-run_psql() {
-    local server="$1" port="$2" sql="$3"
-    shift 3
+# Run a query against one host:port (or URI) in a given database.
+# Prints psql output on stdout. For a URI the database is in the URI,
+# so the db argument is ignored there.
+run_psql_db() {
+    local server="$1" port="$2" db="$3" sql="$4"
+    shift 4
     local -a args=(-X -w --no-psqlrc -t -A -F '|')
     if [[ "$server" == postgres://* || "$server" == postgresql://* ]]; then
         args+=("$server")
     else
-        args+=(-h "$server" -p "$port" -U "$ADMIN_USER" -d "$DATABASE")
+        args+=(-h "$server" -p "$port" -U "$ADMIN_USER" -d "$db")
     fi
     PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT" PGSSLMODE="$SSLMODE" \
         psql "${args[@]}" "$@" -c "$sql"
+}
+
+# Run a query against one host:port (or URI) in the maintenance database.
+run_psql() {
+    local server="$1" port="$2" sql="$3"
+    shift 3
+    run_psql_db "$server" "$port" "$DATABASE" "$sql" "$@"
+}
+
+# Owned-object count expression for one role in one database:
+# tables/views/etc. (pg_class) + schemas + types. It references r
+# (pg_roles) and returns a single number; callers wrap it in a SELECT.
+owned_objects_sql() {
+    printf '%s' "(SELECT count(*) FROM pg_class c WHERE c.relowner = r.oid) + (SELECT count(*) FROM pg_namespace n WHERE n.nspowner = r.oid) + (SELECT count(*) FROM pg_type t WHERE t.typowner = r.oid)"
 }
 
 # ---------------------------------------------------------------------------
@@ -470,14 +573,17 @@ run_psql() {
 printf '\n%s=== Phase 1: Scanning Servers & Checking Role Existence ===%s\n' "$BOLD" "$NC"
 printf 'Servers to scan : %d\n' "${#SERVERS[@]}"
 printf 'Target users    : %s\n\n' "${USERS[*]}"
-printf 'Admin user      : %s, database: %s, ports to try: %s\n\n' "$ADMIN_USER" "$DATABASE" "$DEFAULT_PORTS_CFG"
+printf 'Admin user      : %s, database: %s, ports to try: %s\n' "$ADMIN_USER" "$DATABASE" "$DEFAULT_PORTS_CFG"
+printf 'All databases   : %s\n\n' "$ALL_DBS"
 
 declare -A SERVER_STATUS=()    # server -> ONLINE | UNREACHABLE
 declare -A SERVER_PORT=()      # server -> actual port used (or - for URI)
 declare -A USER_EXISTS=()      # "server|user" -> 1 | 0
 declare -A USER_IS_SUPER=()    # "server|user" -> t | f
 declare -A USER_SESSIONS=()    # "server|user" -> active session count
-declare -A USER_OWNED=()       # "server|user" -> owned-object count
+declare -A USER_OWNED=()       # "server|user" -> owned-object count (all DBs if --all-dbs)
+declare -A USER_OWNED_DBS=()   # "server|user" -> "db:count;db:count" (only with --all-dbs)
+declare -A SERVER_DBS=()       # server -> space-separated database list (only with --all-dbs)
 declare -A USER_BLOCKED=()     # "server|user" -> reason if protected
 declare -a DELETION_CANDIDATES=()
 
@@ -542,12 +648,13 @@ for server in "${SERVERS[@]}"; do
         if is_protected_role "$user"; then
             USER_BLOCKED["$key"]="protected system role"
         fi
-        # One query: superuser, active sessions, owned objects (pg_class).
+        # One query: superuser, active sessions, owned objects
+        # (pg_class + schemas + types) in the maintenance database.
         # :"target_user" is psql's quoted-identifier substitution.
         if [[ "$ENTRY_IS_URI" == true ]]; then
-            role_info="$(run_psql "$server" "-" "SELECT r.rolsuper, (SELECT count(*) FROM pg_stat_activity a WHERE a.usename = r.rolname), (SELECT count(*) FROM pg_class c WHERE c.relowner = r.oid) FROM pg_roles r WHERE r.rolname = :'target_user';" -v target_user="$user" 2>/dev/null || true)"
+            role_info="$(run_psql "$server" "-" "SELECT r.rolsuper, (SELECT count(*) FROM pg_stat_activity a WHERE a.usename = r.rolname), ($(owned_objects_sql)) FROM pg_roles r WHERE r.rolname = :'target_user';" -v target_user="$user" 2>/dev/null || true)"
         else
-            role_info="$(run_psql "$ENTRY_HOST" "$used_port" "SELECT r.rolsuper, (SELECT count(*) FROM pg_stat_activity a WHERE a.usename = r.rolname), (SELECT count(*) FROM pg_class c WHERE c.relowner = r.oid) FROM pg_roles r WHERE r.rolname = :'target_user';" -v target_user="$user" 2>/dev/null || true)"
+            role_info="$(run_psql "$ENTRY_HOST" "$used_port" "SELECT r.rolsuper, (SELECT count(*) FROM pg_stat_activity a WHERE a.usename = r.rolname), ($(owned_objects_sql)) FROM pg_roles r WHERE r.rolname = :'target_user';" -v target_user="$user" 2>/dev/null || true)"
         fi
         if [[ -n "$role_info" ]]; then
             USER_EXISTS["$key"]="1"
@@ -558,7 +665,39 @@ for server in "${SERVERS[@]}"; do
             if [[ -z "${USER_BLOCKED[$key]+x}" ]]; then
                 DELETION_CANDIDATES+=("$key")
             fi
-            log_msg "SCAN server=$server port=$used_port user=$user exists=true superuser=$is_super active_sessions=$sess_count owned_objects=$owned_count"
+            # --all-dbs: repeat the owned-object count in every other
+            # database on this server. URIs cannot switch database, so
+            # they are scanned in the maintenance database only.
+            USER_OWNED_DBS["$key"]=""
+            if [[ "$ALL_DBS" == true && "$ENTRY_IS_URI" != true ]]; then
+                db_list="$(run_psql "$ENTRY_HOST" "$used_port" "SELECT datname FROM pg_database WHERE datallowconn AND datname NOT IN ('template0','template1') ORDER BY 1;" 2>/dev/null || true)"
+                if [[ -n "$db_list" ]]; then
+                    SERVER_DBS["$server"]="$(printf '%s' "$db_list" | tr '\n' ' ')"
+                    owned_detail=""
+                    total_owned="$owned_count"
+                    while IFS= read -r dbname; do
+                        [[ -z "$dbname" ]] && continue
+                        [[ "$dbname" == "$DATABASE" ]] && continue
+                        db_owned="$(run_psql_db "$ENTRY_HOST" "$used_port" "$dbname" "SELECT ($(owned_objects_sql)) FROM pg_roles r WHERE r.rolname = :'target_user';" -v target_user="$user" 2>/dev/null || echo "0")"
+                        db_owned="$(trim "$db_owned")"
+                        [[ "$db_owned" =~ ^[0-9]+$ ]] || db_owned="0"
+                        total_owned=$((total_owned + db_owned))
+                        if [[ "$db_owned" != "0" ]]; then
+                            [[ -n "$owned_detail" ]] && owned_detail="$owned_detail;"
+                            owned_detail="${owned_detail}${dbname}:${db_owned}"
+                        fi
+                        log_msg "SCAN server=$server db=$dbname user=$user owned_objects=$db_owned"
+                    done <<< "$db_list"
+                    USER_OWNED["$key"]="$total_owned"
+                    USER_OWNED_DBS["$key"]="$owned_detail"
+                    owned_count="$total_owned"
+                else
+                    log_msg "SCAN server=$server user=$user all-dbs: database list failed; maintenance-DB count only"
+                fi
+            elif [[ "$ALL_DBS" == true ]]; then
+                log_msg "SCAN server=$server user=$user all-dbs: URI entry, maintenance-DB count only"
+            fi
+            log_msg "SCAN server=$server port=$used_port user=$user exists=true superuser=$is_super active_sessions=$sess_count owned_objects=$owned_count owned_dbs=${USER_OWNED_DBS[$key]:-}"
         else
             USER_EXISTS["$key"]="0"
             USER_IS_SUPER["$key"]="f"
@@ -579,7 +718,7 @@ printf '%-34s %-8s %-18s %-12s %-9s %-9s %-9s %s\n' "---------------------------
 for server in "${SERVERS[@]}"; do
     if [[ "${SERVER_STATUS[$server]}" != "ONLINE" ]]; then
         printf '%-34s %-8s %-18s %s%-12s%s %-9s %-9s %-9s %s\n' "$server" "-" "(all)" "$RED" "UNREACHABLE" "$NC" "-" "-" "-" "tried all configured ports"
-        printf '%s,%s,%s,%s,%s,%s,%s,%s\n' "$server" "-" "(all)" "UNREACHABLE" "-" "-" "-" "tried all configured ports" >> "$CSV_FILE"
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$server" "-" "(all)" "UNREACHABLE" "-" "-" "-" "tried all configured ports" "" >> "$CSV_FILE"
         continue
     fi
     for user in "${USERS[@]}"; do
@@ -592,13 +731,16 @@ for server in "${SERVERS[@]}"; do
             else
                 status="EXISTS"
                 notes="candidate for deletion"
+                if [[ -n "${USER_OWNED_DBS[$key]:-}" ]]; then
+                    notes="$notes; owned in ${USER_OWNED_DBS[$key]}"
+                fi
             fi
         else
             status="NOT FOUND"
             notes="nothing to drop"
         fi
         printf '%-34s %-8s %-18s %-12s %-9s %-9s %-9s %s\n' "$server" "$port" "$user" "$status" "${USER_IS_SUPER[$key]:-f}" "${USER_SESSIONS[$key]:-0}" "${USER_OWNED[$key]:-0}" "$notes"
-        printf '%s,%s,%s,%s,%s,%s,%s,%s\n' "$server" "$port" "$user" "$status" "${USER_IS_SUPER[$key]:-f}" "${USER_SESSIONS[$key]:-0}" "${USER_OWNED[$key]:-0}" "$notes" >> "$CSV_FILE"
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$server" "$port" "$user" "$status" "${USER_IS_SUPER[$key]:-f}" "${USER_SESSIONS[$key]:-0}" "${USER_OWNED[$key]:-0}" "$notes" "${USER_OWNED_DBS[$key]:-}" >> "$CSV_FILE"
     done
 done
 
@@ -620,20 +762,67 @@ if [[ ${#DELETION_CANDIDATES[@]} -eq 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Approval gate
+# Approval gate - per item by default
 # ---------------------------------------------------------------------------
-if [[ "$AUTO_YES" != true ]]; then
+# Each candidate is approved (or skipped) on its own, so one bad row
+# cannot take the rest with it. --approve-all restores the old gate:
+# type DROP once to approve every candidate. --yes approves them all
+# without prompting. Typing q at a prompt aborts the whole run.
+declare -a APPROVED_CANDIDATES=()
+if [[ "$AUTO_YES" == true ]]; then
+    APPROVED_CANDIDATES=("${DELETION_CANDIDATES[@]}")
+    log_msg "Approval skipped with --yes (${#APPROVED_CANDIDATES[@]} approved)"
+elif [[ "$APPROVE_ALL" == true ]]; then
     printf '\n%sWARNING: this will DROP %d role(s) on the servers above.%s\n' "$RED" "${#DELETION_CANDIDATES[@]}" "$NC"
-    printf 'Type DROP (exactly, in capitals) to proceed, or anything else to abort: '
+    printf 'Type DROP (exactly, in capitals) to approve them all, or anything else to abort: '
     IFS= read -r approval || approval=""
     if [[ "$approval" != "DROP" ]]; then
         printf 'Aborted by operator. No roles were dropped.\n'
         log_msg "Aborted at approval gate (answer was not DROP)"
         exit 1
     fi
-    log_msg "Approval given at gate (typed DROP)"
+    APPROVED_CANDIDATES=("${DELETION_CANDIDATES[@]}")
+    log_msg "Approval given at gate (typed DROP, all ${#APPROVED_CANDIDATES[@]} approved)"
 else
-    log_msg "Approval skipped with --yes"
+    printf '\n%sApproval, one candidate at a time.%s\n' "$BOLD" "$NC"
+    printf 'Answer y to drop it, anything else to skip it, a to approve the rest, q to abort the run.\n'
+    approve_rest=false
+    for key in "${DELETION_CANDIDATES[@]}"; do
+        server="${key%%|*}"
+        user="${key#*|}"
+        if [[ "$approve_rest" == true ]]; then
+            APPROVED_CANDIDATES+=("$key")
+            log_msg "APPROVED server=$server user=$user (approve-rest)"
+            continue
+        fi
+        printf 'Drop %-18s on %-34s (port %s, superuser %s, sessions %s, owned %s)? [y/N/a/q] ' \
+            "$user" "$server" "${SERVER_PORT[$server]:--}" "${USER_IS_SUPER[$key]:-f}" "${USER_SESSIONS[$key]:-0}" "${USER_OWNED[$key]:-0}"
+        IFS= read -r answer || answer=""
+        case "$answer" in
+            y|Y|yes|YES)
+                APPROVED_CANDIDATES+=("$key")
+                log_msg "APPROVED server=$server user=$user" ;;
+            a|A|all|ALL)
+                approve_rest=true
+                APPROVED_CANDIDATES+=("$key")
+                log_msg "APPROVED server=$server user=$user (approve-rest started)" ;;
+            q|Q|quit|QUIT)
+                printf 'Aborted by operator. No roles were dropped.\n'
+                log_msg "Aborted at approval gate (q on server=$server user=$user)"
+                exit 1 ;;
+            *)
+                printf 'Skipped.\n'
+                log_msg "SKIPPED server=$server user=$user (not approved)" ;;
+        esac
+    done
+    printf 'Approved %d of %d candidate(s).\n' "${#APPROVED_CANDIDATES[@]}" "${#DELETION_CANDIDATES[@]}"
+fi
+
+if [[ ${#APPROVED_CANDIDATES[@]} -eq 0 ]]; then
+    printf '\nNo roles were approved. Nothing was changed.\n'
+    log_msg "No roles approved; exiting without changes"
+    printf 'Log: %s\nCSV: %s\n' "$LOG_FILE" "$CSV_FILE"
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -658,17 +847,27 @@ drop_one() {
         run_psql "$host" "$port" "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = :'target_user' AND pid <> pg_backend_pid();" -v target_user="$role" >/dev/null 2>&1 || true
         log_msg "DROP server=$server user=$role terminated sessions (if any)"
     fi
-    # Reassign / drop owned objects first, if requested.
+    # Reassign / drop owned objects first, if requested. With --all-dbs
+    # this runs in every database found on the server, not just the
+    # maintenance database; otherwise it runs there only.
     if [[ -n "$REASSIGN_TO" ]]; then
-        run_psql "$host" "$port" "REASSIGN OWNED BY :'target_user' TO :'reassign_to';" -v target_user="$role" -v reassign_to="$REASSIGN_TO" >/dev/null 2>&1 || true
-        run_psql "$host" "$port" "DROP OWNED BY :'target_user';" -v target_user="$role" >/dev/null 2>&1 || true
-        log_msg "DROP server=$server user=$role reassigned owned objects to $REASSIGN_TO"
+        local -a reassign_dbs=("$DATABASE")
+        if [[ "$ALL_DBS" == true && -n "${SERVER_DBS[$server]:-}" ]]; then
+            # shellcheck disable=SC2206
+            reassign_dbs=(${SERVER_DBS[$server]})
+        fi
+        local rdb
+        for rdb in "${reassign_dbs[@]}"; do
+            run_psql_db "$host" "$port" "$rdb" "REASSIGN OWNED BY :'target_user' TO :'reassign_to';" -v target_user="$role" -v reassign_to="$REASSIGN_TO" >/dev/null 2>&1 || true
+            run_psql_db "$host" "$port" "$rdb" "DROP OWNED BY :'target_user';" -v target_user="$role" >/dev/null 2>&1 || true
+        done
+        log_msg "DROP server=$server user=$role reassigned owned objects to $REASSIGN_TO in db(s): ${reassign_dbs[*]}"
     fi
     # DROP ROLE with psql's quoted-identifier substitution - never raw text.
     run_psql "$host" "$port" "DROP ROLE :'target_user';" -v target_user="$role"
 }
 
-for key in "${DELETION_CANDIDATES[@]}"; do
+for key in "${APPROVED_CANDIDATES[@]}"; do
     server="${key%%|*}"
     user="${key#*|}"
     port="${SERVER_PORT[$server]}"
@@ -695,11 +894,13 @@ printf '\n%s=== Phase 4: Verification ===%s\n' "$BOLD" "$NC"
 verified_count=0
 still_exists_count=0
 
-for key in "${DELETION_CANDIDATES[@]}"; do
+declare -A VERIFY_RESULT=()   # "server|user" -> verified gone | STILL EXISTS | skipped
+for key in "${APPROVED_CANDIDATES[@]}"; do
     server="${key%%|*}"
     user="${key#*|}"
     if [[ "${DROP_RESULT[$key]:-}" != "DROPPED" ]]; then
         still_exists_count=$((still_exists_count + 1))
+        VERIFY_RESULT["$key"]="skipped"
         printf '%-18s on %-34s : %snot dropped, skipping verification%s\n' "$user" "$server" "$YELLOW" "$NC"
         log_msg "VERIFY server=$server user=$user result=skipped (drop ${DROP_RESULT[$key]:-unknown})"
         continue
@@ -712,10 +913,12 @@ for key in "${DELETION_CANDIDATES[@]}"; do
     still="$(trim "$still")"
     if [[ "$still" == "0" ]]; then
         verified_count=$((verified_count + 1))
+        VERIFY_RESULT["$key"]="verified gone"
         printf '%-18s on %-34s : %sverified gone%s\n' "$user" "$server" "$GREEN" "$NC"
         log_msg "VERIFY server=$server user=$user result=verified gone"
     else
         still_exists_count=$((still_exists_count + 1))
+        VERIFY_RESULT["$key"]="STILL EXISTS"
         printf '%-18s on %-34s : %sSTILL EXISTS / could not verify (count=%s)%s\n' "$user" "$server" "$RED" "$still" "$NC"
         log_msg "VERIFY server=$server user=$user result=STILL EXISTS or unverified count=$still"
     fi
@@ -744,33 +947,120 @@ log_msg "SUMMARY status=$RUN_STATUS dropped=$dropped_count failed=$failed_count 
 
 # Email the summary, even on partial failure. A missing mail command is
 # warned about, but must not hide a failed drop.
+#
+# Transports (mail_cmd in the conf, or --mail-cmd):
+#   mailx    - the mailx binary, with the CSV and log attached
+#              (GNU mailx uses -A, heirloom mailx uses -a)
+#   sendmail - /usr/sbin/sendmail (or sendmail_path), with a MIME
+#              multipart message carrying the CSV and log as attachments
+#   auto     - mailx if present, else sendmail, else no email
+# The body is a short summary with a per-server / per-user table.
+# The full detail is in the attached log and CSV, not inlined.
 if [[ -z "$EMAIL_TO" ]]; then
     printf '%sWarning:%s email_to is empty in the conf file; no email sent.\n' "$YELLOW" "$NC"
     log_msg "EMAIL skipped: email_to empty"
-elif ! command -v "$MAIL_CMD" >/dev/null 2>&1; then
-    printf '%sWarning:%s mail command %s not found; no email sent. See the log: %s\n' "$YELLOW" "$NC" "$MAIL_CMD" "$LOG_FILE"
-    log_msg "EMAIL skipped: mail command $MAIL_CMD not found"
 else
     subject="pg_drop_users $RUN_STATUS: dropped $dropped_count, failed $failed_count (run $RUN_ID)"
+    body_file="${LOG_FILE}.email_body.txt"
     {
         printf 'pg_drop_users run %s\n\n' "$RUN_ID"
-        printf 'Status: %s\nDropped: %d\nFailed: %d\nVerified gone: %d\nStill present: %d\n\n' \
-            "$RUN_STATUS" "$dropped_count" "$failed_count" "$verified_count" "$still_exists_count"
-        printf 'Servers: %s\nUsers: %s\n\n' "${SERVERS[*]}" "${USERS[*]}"
-        printf 'Log: %s\nCSV: %s\n' "$LOG_FILE" "$CSV_FILE"
-        printf '\nFull log:\n'
-        cat "$LOG_FILE" 2>/dev/null || true
-    } > "${LOG_FILE}.email_body.txt"
-    if [[ -n "$EMAIL_FROM" ]]; then
-        "$MAIL_CMD" -s "$subject" -r "$EMAIL_FROM" "$EMAIL_TO" < "${LOG_FILE}.email_body.txt" \
-            && log_msg "EMAIL sent to $EMAIL_TO status=$RUN_STATUS" \
-            || log_msg "EMAIL failed to send to $EMAIL_TO (mail command exited non-zero)"
-    else
-        "$MAIL_CMD" -s "$subject" "$EMAIL_TO" < "${LOG_FILE}.email_body.txt" \
-            && log_msg "EMAIL sent to $EMAIL_TO status=$RUN_STATUS" \
-            || log_msg "EMAIL failed to send to $EMAIL_TO (mail command exited non-zero)"
+        printf 'Status: %s\nDropped: %d\nFailed: %d\nVerified gone: %d\nStill present: %d\nApproved: %d of %d candidate(s)\n\n' \
+            "$RUN_STATUS" "$dropped_count" "$failed_count" "$verified_count" "$still_exists_count" "${#APPROVED_CANDIDATES[@]}" "${#DELETION_CANDIDATES[@]}"
+        printf 'Per-server results:\n'
+        for server in "${SERVERS[@]}"; do
+            printf '  %s (port %s): %s\n' "$server" "${SERVER_PORT[$server]:--}" "${SERVER_STATUS[$server]:-unknown}"
+            for user in "${USERS[@]}"; do
+                key="${server}|${user}"
+                if [[ -n "${USER_BLOCKED[$key]+x}" ]]; then
+                    printf '    %-18s BLOCKED (%s)\n' "$user" "${USER_BLOCKED[$key]}"
+                elif [[ "${USER_EXISTS[$key]:-0}" != "1" ]]; then
+                    printf '    %-18s NOT FOUND\n' "$user"
+                elif [[ -n "${DROP_RESULT[$key]+x}" ]]; then
+                    printf '    %-18s %s / %s\n' "$user" "${DROP_RESULT[$key]}" "${VERIFY_RESULT[$key]:-}"
+                else
+                    printf '    %-18s not approved / not dropped\n' "$user"
+                fi
+            done
+        done
+        printf '\nLog: %s\nCSV: %s\n' "$LOG_FILE" "$CSV_FILE"
+        printf 'The audit log and CSV summary are attached to this email.\n'
+    } > "$body_file"
+
+    # Resolve the transport.
+    transport=""
+    sendmail_bin=""
+    if [[ "$MAIL_CMD" == "mailx" || "$MAIL_CMD" == "auto" ]]; then
+        if command -v mailx >/dev/null 2>&1; then
+            transport="mailx"
+        elif [[ "$MAIL_CMD" == "mailx" ]]; then
+            transport=""
+        fi
     fi
-    rm -f "${LOG_FILE}.email_body.txt"
+    if [[ -z "$transport" && ( "$MAIL_CMD" == "sendmail" || "$MAIL_CMD" == "auto" ) ]]; then
+        if [[ -x "$SENDMAIL_PATH" ]]; then
+            sendmail_bin="$SENDMAIL_PATH"
+            transport="sendmail"
+        elif command -v sendmail >/dev/null 2>&1; then
+            sendmail_bin="$(command -v sendmail)"
+            transport="sendmail"
+        fi
+    fi
+
+    if [[ -z "$transport" ]]; then
+        printf '%sWarning:%s mail command %s not found; no email sent. See the log: %s\n' "$YELLOW" "$NC" "$MAIL_CMD" "$LOG_FILE"
+        log_msg "EMAIL skipped: mail transport $MAIL_CMD not found"
+    elif [[ "$transport" == "mailx" ]]; then
+        # GNU mailx attaches with -A, heirloom mailx with -a.
+        attach_flag="-a"
+        if mailx -V 2>&1 | grep -qi gnu; then attach_flag="-A"; fi
+        if [[ -n "$EMAIL_FROM" ]]; then
+            mailx -s "$subject" -r "$EMAIL_FROM" "$attach_flag" "$CSV_FILE" "$attach_flag" "$LOG_FILE" "$EMAIL_TO" < "$body_file" \
+                && log_msg "EMAIL sent to $EMAIL_TO via mailx status=$RUN_STATUS (CSV and log attached)" \
+                || log_msg "EMAIL failed to send to $EMAIL_TO via mailx (mailx exited non-zero)"
+        else
+            mailx -s "$subject" "$attach_flag" "$CSV_FILE" "$attach_flag" "$LOG_FILE" "$EMAIL_TO" < "$body_file" \
+                && log_msg "EMAIL sent to $EMAIL_TO via mailx status=$RUN_STATUS (CSV and log attached)" \
+                || log_msg "EMAIL failed to send to $EMAIL_TO via mailx (mailx exited non-zero)"
+        fi
+    else
+        # sendmail: build a MIME multipart message ourselves, so the
+        # CSV and log travel as real attachments, not inlined text.
+        mime_file="${LOG_FILE}.email_mime.txt"
+        boundary="pgdropusers-${RUN_ID}-$$"
+        {
+            printf 'To: %s\n' "$EMAIL_TO"
+            [[ -n "$EMAIL_FROM" ]] && printf 'From: %s\n' "$EMAIL_FROM"
+            printf 'Subject: %s\n' "$subject"
+            printf 'MIME-Version: 1.0\n'
+            printf 'Content-Type: multipart/mixed; boundary="%s"\n' "$boundary"
+            printf '\n--%s\nContent-Type: text/plain; charset="utf-8"\n\n' "$boundary"
+            cat "$body_file"
+            for attach in "$CSV_FILE" "$LOG_FILE"; do
+                printf '\n--%s\n' "$boundary"
+                printf 'Content-Type: text/plain; name="%s"\n' "$(basename "$attach")"
+                if command -v base64 >/dev/null 2>&1; then
+                    printf 'Content-Transfer-Encoding: base64\n'
+                    printf 'Content-Disposition: attachment; filename="%s"\n\n' "$(basename "$attach")"
+                    base64 "$attach"
+                else
+                    printf 'Content-Disposition: attachment; filename="%s"\n\n' "$(basename "$attach")"
+                    cat "$attach"
+                fi
+            done
+            printf '\n--%s--\n' "$boundary"
+        } > "$mime_file"
+        if [[ -n "$EMAIL_FROM" ]]; then
+            "$sendmail_bin" -t -i -f "$EMAIL_FROM" < "$mime_file" \
+                && log_msg "EMAIL sent to $EMAIL_TO via sendmail status=$RUN_STATUS (CSV and log attached)" \
+                || log_msg "EMAIL failed to send to $EMAIL_TO via sendmail (sendmail exited non-zero)"
+        else
+            "$sendmail_bin" -t -i < "$mime_file" \
+                && log_msg "EMAIL sent to $EMAIL_TO via sendmail status=$RUN_STATUS (CSV and log attached)" \
+                || log_msg "EMAIL failed to send to $EMAIL_TO via sendmail (sendmail exited non-zero)"
+        fi
+        rm -f "$mime_file"
+    fi
+    rm -f "$body_file"
 fi
 
 if [[ "$RUN_STATUS" == "SUCCESS" ]]; then

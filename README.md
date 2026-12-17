@@ -5,7 +5,9 @@ existence report first, an explicit approval gate, verification afterwards,
 and an email summary.
 
 This is a destructive tool by design. It never drops anything without
-showing you the report first and asking you to type `DROP`.
+showing you the report first and asking you to approve each
+candidate — or, with `--approve-all`, to type `DROP` once for all
+of them.
 
 ## Quick start
 
@@ -31,10 +33,17 @@ chmod +x pg_drop_users.sh
 
 1. **Phase 1 — scan.** For each server, connect and check each target
    role in `pg_roles`: exists / not found, superuser, active sessions,
-   and owned-object count. Unreachable servers are reported, not fatal.
+   and owned-object count (tables/views, schemas, and types).
+   Unreachable servers are reported, not fatal. With `--all-dbs`,
+   owned objects are counted in every database on the server, not
+   just the one you connect to, and the per-database breakdown is
+   shown in the report and CSV.
 2. **Phase 2 — report and approval.** A table of every server × user is
-   printed. Nothing is dropped unless you type `DROP` exactly at the
-   prompt. `--dry-run` stops here.
+   printed. Nothing is dropped unless you approve it: by default one
+   candidate at a time (`y` to drop, anything else to skip, `a` to
+   approve the rest, `q` to abort). `--approve-all` restores the old
+   gate — type `DROP` once to approve every candidate.
+   `--dry-run` stops here.
 3. **Phase 3 — drop.** Approved, existing, non-protected roles only.
    `DROP ROLE` uses psql's quoted-identifier substitution, never raw
    text interpolation.
@@ -64,8 +73,13 @@ for one run. Copy the template and edit it; it contains no passwords.
 - `sslmode` — libpq sslmode (default `require`)
 - `protected_roles` — never dropped (default
   `postgres,rdsadmin,rds_superuser,cloudsqladmin,pg_*`)
+- `all_databases` — scan every database for owned objects (default
+  `false`); CLI: `--all-dbs`
+- `exclude_users`, `exclude_servers` — skip these even if listed
+  (default empty); CLI: `--exclude-users` / `--exclude-servers`
 - `servers_file`, `users_file` — used only when no CLI input is given
-- `email_to`, `email_from`, `mail_cmd` — email summary settings
+- `email_to`, `email_from`, `mail_cmd`, `sendmail_path` — email
+  summary settings; `mail_cmd` is `mailx`, `sendmail`, or `auto`
 
 ## Servers
 
@@ -108,6 +122,28 @@ line. `PGPASSWORD` and `--ask-password` work for any port.
 - `-u` + `-U` together: merged, trimmed, deduped, order preserved.
 - Role names are validated before any server is touched
   (`^[A-Za-z_][A-Za-z0-9_$]*$`); anything else is rejected.
+- `--exclude-users` / `--exclude-servers` skip a role or a server
+  even if it is in the list — useful for holding one cluster back
+  from a run without editing the files.
+
+## All databases
+
+By default the owned-object count is for the maintenance database
+only. That can miss objects a role owns in another database, which
+would then block the drop. `--all-dbs` lists every connectable
+database on each server (except `template0` / `template1`) and
+counts owned objects in each of them. The total is shown in the
+report, and the per-database breakdown (`appdb:2;reporting:1`) is
+in the notes and in the `owned_databases` CSV column. With
+`--reassign-to`, the reassignment also runs in every database.
+
+```bash
+./pg_drop_users.sh -u alice --all-dbs --dry-run
+```
+
+This does not work for `postgres://` URI entries — a URI pins the
+database, so those servers are scanned in the maintenance database
+only, and the log says so.
 
 ## Passwords
 
@@ -130,6 +166,10 @@ exit. Never put a password in the conf file, `servers.txt`, or `users.txt`.
   before dropping it.
 - `--reassign-to ROLE` runs `REASSIGN OWNED ... TO ROLE` and
   `DROP OWNED` before the drop, so owned objects do not block it.
+  With `--all-dbs` it runs in every database on the server.
+- Approval is per candidate by default: you are asked about each
+  server × user in turn (`y` / skip / `a` for the rest / `q` to
+  abort). `--approve-all` types `DROP` once for all of them.
 - `--dry-run` makes no changes and sends no email.
 - `-y` / `--yes` skips the approval prompt — use it only for reviewed,
   automated runs.
@@ -138,11 +178,31 @@ exit. Never put a password in the conf file, `servers.txt`, or `users.txt`.
 
 ## Email
 
-`mailx` sends a summary to `email_to` in the conf, with the run status
-(`SUCCESS` / `PARTIAL` / `FAILED`) in the subject. The body includes
-the counts and the log / CSV paths, and the full log. If `email_to` is
-empty, or `mailx` is missing, a warning is printed and logged — the
-drop result is not hidden.
+A summary is sent to `email_to` in the conf, with the run status
+(`SUCCESS` / `PARTIAL` / `FAILED`) in the subject. The body has the
+counts and a per-server / per-user table (dropped, verified gone,
+still present, blocked, not found, not approved). The audit log and
+CSV summary are attached — the full log is no longer inlined in
+the body.
+
+Transports, set with `mail_cmd` in the conf or `--mail-cmd`:
+
+- `mailx` (default) — the `mailx` binary, with the CSV and log
+  attached (`-A` on GNU mailx, `-a` on heirloom mailx).
+- `sendmail` — sends via `sendmail_path` (default
+  `/usr/sbin/sendmail`), as a MIME multipart message with the CSV
+  and log as base64 attachments.
+- `auto` — `mailx` if present, else `sendmail`.
+
+If `email_to` is empty, or no mail transport is found, a warning is
+printed and logged — the drop result is not hidden. Use
+`--mail-cmd sendmail` on hosts where `mailx` is not installed, or
+where the mail is relayed through the local sendmail / postfix
+setup.
+
+```bash
+./pg_drop_users.sh -u alice --mail-cmd sendmail --ask-password
+```
 
 ## Example use cases
 
@@ -211,10 +271,26 @@ the script at them, so real hosts and roles are never committed.
   --users-file /home/dba/leavers.txt --ask-password
 ```
 
+### 8. All databases, one user held back, sendmail
+Check owned objects in every database, skip one leaver for now,
+and email the summary via sendmail instead of mailx.
+
+```bash
+./pg_drop_users.sh -u alice,bob,carol --exclude-users carol \
+  --all-dbs --mail-cmd sendmail --dry-run
+./pg_drop_users.sh -u alice,bob --exclude-users carol \
+  --all-dbs --mail-cmd sendmail --ask-password
+```
+
+At each prompt, answer `y` for the rows you want dropped and
+anything else to skip that row; `a` approves the rest, `q` aborts.
+
 ## Options
 
 See `./pg_drop_users.sh --help` for the full list, including `--conf`,
-`--sslmode`, `--timeout`, `--log`, and `--csv`.
+`--sslmode`, `--timeout`, `--log`, `--csv`, `--all-dbs`,
+`--exclude-users`, `--exclude-servers`, `--approve-all`, and
+`--mail-cmd` / `--sendmail-path`.
 
 ## Testing
 
