@@ -4,6 +4,9 @@
 # UNREACHABLE, make no changes, and exit 0.
 #
 # Usage: ./tests/test_dry_run.sh
+# NOTE: scripts are always run via `bash ...`, never executed directly:
+# GitHub's web upload strips the executable bit, so direct execution
+# fails with exit 126 (Permission denied) in CI. See CI run 49942007386.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,7 +19,7 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 pass() { printf 'PASS: %s\n' "$1"; }
 
 # --- --help ---------------------------------------------------------------
-"$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q "Usage:" || fail "--help"
+bash "$SCRIPT_DIR/pg_drop_users.sh" --help | grep -q "Usage:" || fail "--help"
 pass "--help"
 
 # --- bash syntax ----------------------------------------------------------
@@ -41,7 +44,7 @@ email_from =
 mail_cmd = mailx
 EOF
 
-out="$("$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/pg_drop_users.conf" \
+out="$(bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/pg_drop_users.conf" \
     --servers-file "$TMP/servers.txt" -u alice,bob --dry-run \
     --log "$TMP/run.log" --csv "$TMP/run.csv" 2>&1)" || fail "--dry-run exited non-zero"
 echo "$out" | grep -q "UNREACHABLE" || fail "dry-run did not report UNREACHABLE"
@@ -55,7 +58,7 @@ grep -q "UNREACHABLE" "$TMP/run.csv" || fail "CSV does not record UNREACHABLE"
 pass "--dry-run with unreachable servers, port fallback reported"
 
 # --- invalid role name is rejected before any connection ------------------
-if "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/pg_drop_users.conf" \
+if bash "$SCRIPT_DIR/pg_drop_users.sh" --conf "$TMP/pg_drop_users.conf" \
     --servers-file "$TMP/servers.txt" -u "alice; DROP TABLE x" --dry-run \
     --log "$TMP/run2.log" --csv "$TMP/run2.csv" >/dev/null 2>&1; then
     fail "invalid role name was accepted"
@@ -63,7 +66,7 @@ fi
 pass "invalid role name rejected"
 
 # --- PGPASSWORD is never echoed in the log --------------------------------
-PGPASSWORD='s3cret-not-to-log' "$SCRIPT_DIR/pg_drop_users.sh" \
+PGPASSWORD='s3cret-not-to-log' bash "$SCRIPT_DIR/pg_drop_users.sh" \
     --conf "$TMP/pg_drop_users.conf" \
     --servers-file "$TMP/servers.txt" -u alice --dry-run \
     --log "$TMP/run3.log" --csv "$TMP/run3.csv" >/dev/null 2>&1 || fail "dry-run with PGPASSWORD set failed"
