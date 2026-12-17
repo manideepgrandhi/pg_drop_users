@@ -1,0 +1,6 @@
+# Real server / user lists and run outputs are never committed.
+servers.txt
+users.txt
+*.log
+*.csv
+reports/
